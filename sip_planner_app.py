@@ -1,6 +1,6 @@
 # ============================================================
 # Valuation-linked SIP Planner  |  Streamlit + Plotly
-# - Enter your corpus, normal monthly SIP and SIP duration
+# - Enter an optional lumpsum (invested on the first SIP date), your normal monthly SIP and the SIP duration
 # - The app reads the monthly valuation ratio (previous month's average CMP / 124 DMA,
 #   the same number the Breakout & Valuation Analyzer uses) of an index, stock or mutual fund
 # - Two SIP styles:
@@ -9,7 +9,7 @@
 #     2) Invest only when cheap: SIP only in months when the ratio is below 1.00 (or your own level);
 #        months at or above it are skipped. Skipped SIPs can be added to the next SIP month (catch-up),
 #        and the raise-when-very-cheap steps can be kept or switched off.
-#   Extra money always comes from the part of the corpus not needed for the remaining normal SIPs.
+#   There is no corpus limit: amounts follow your rule and multipliers.
 # Data: Yahoo Finance (stocks, indices) and mfapi.in (AMFI mutual-fund NAV)
 # ============================================================
 import html as _html
@@ -326,28 +326,22 @@ def rule_label(mult):
     return "Skip this month" if mult == 0 else "Normal SIP" if mult == 1 else f"{mult:g}× normal SIP"
 
 
-def build_plan(start_p, n, corpus, base, cur_p, ratio_of, rules, step, first_dt, first_px, skip_top=None, catch_up=False):
-    """Month-by-month suggestion.
+def build_plan(start_p, n, lump, base, cur_p, ratio_of, rules, step, first_dt, first_px, skip_top=None, catch_up=False):
+    """Month-by-month suggestion. No corpus limit: each month's SIP is the normal SIP times the rule's multiplier.
 
+    lump      : invested on the first SIP date, whatever the ratio.
     Months up to and including the current month use the real ratio. Later months are shown at the normal SIP,
-    because their ratio is not known yet. The corpus is split into
-      * the money already committed: the normal SIP for every remaining month, plus any skipped SIPs still
-        waiting to be invested (catch-up), and
-      * a reserve (the rest of the corpus) that funds the extra amount in very cheap months.
-    skip_top: set to the cut-off ratio when the 'invest only when cheap' style is on.
-    catch_up: add the SIPs of skipped months to the next month that is invested.
-    Also returns an 'Equal SIP' column: what a plain equal SIP every month would have put in.
+    because their ratio is not known yet.
+    skip_top  : set to the cut-off ratio when the 'invest only when cheap' style is on (months at or above it are skipped).
+    catch_up  : add the SIPs of skipped months to the next month that is invested.
+    'Equal SIP' is what a plain equal SIP every month would put in (the lumpsum is the same in both).
     """
-    rows, left, eq_left, owed = [], float(corpus), float(corpus), 0.0
+    rows, owed, total = [], 0.0, 0.0
     for i in range(n):
         p = start_p + i
-        months_left = n - i
         known = p <= cur_p
         status = "Done" if p < cur_p else "This month" if p == cur_p else "Upcoming"
         ratio = ratio_of(p) if known else float("nan")
-        eq_paid = min(base, eq_left)
-        eq_left -= eq_paid
-        base_paid = min(base, left)
         if not known:
             mult, band, sig = 1.0, "Set on the 1st trading day", ""
         elif math.isnan(ratio):
@@ -359,43 +353,41 @@ def build_plan(start_p, n, corpus, base, cur_p, ratio_of, rules, step, first_dt,
         if known and mult == 0.0:
             base_paid = 0.0
             if catch_up:
-                owed += min(base, max(left - owed, 0.0))
+                owed += base
             why = "no ratio data" if math.isnan(ratio) else f"ratio is at or above {skip_top:.2f}"
             note = f"Skipped: {why}" + (f" · {inr(owed)} waiting" if catch_up else "")
         else:
+            base_paid = base
             if catch_up and owed > 0:
-                catch = min(owed, max(left - base_paid, 0.0))
+                catch, owed = owed, 0.0
             if mult > 1.0:
-                want = int(base * (mult - 1.0) / step + 0.5) * step
-                cap = max(0.0, left - owed - base * months_left)
-                extra = max(0.0, min(want, math.floor(cap / step) * step))
-                if extra < want:
-                    note = "Extra limited by the reserve"
-            if base_paid < base:
-                note = "Corpus used up" if base_paid <= 0 else "Corpus runs short"
-            if not known and skip_top is not None and not note:
+                extra = int(base * (mult - 1.0) / step + 0.5) * step
+            if not known and skip_top is not None:
                 note = f"Only if the ratio is below {skip_top:.2f}"
             if catch > 0:
                 note = (note + " · " if note else "") + f"includes {inr(catch)} of skipped SIPs"
-            owed = max(owed - catch, 0.0)
+        if i == 0 and lump > 0:
+            note = (note + " · " if note else "") + f"{inr(lump)} lumpsum invested"
         sip = base_paid + catch + extra
-        left -= sip
+        lump_i = float(lump) if i == 0 else 0.0
+        total += sip + lump_i
         rows.append({"Month": p.strftime("%b %Y"), "period": p, "Status": status,
                      "SIP date": first_dt.get(p, pd.NaT), "Price": first_px.get(p, np.nan),
                      "Ratio used": ratio, "Signal": sig, "Ratio band": band, "Multiplier": mult,
-                     "Normal SIP": base_paid, "Catch-up": catch, "Extra": extra, "Suggested SIP": sip,
-                     "Waiting": owed, "Corpus left": left, "Equal SIP": eq_paid, "Note": note})
+                     "Lumpsum": lump_i, "Normal SIP": base_paid, "Catch-up": catch, "Extra": extra,
+                     "Suggested SIP": sip, "Waiting": owed, "Total this month": sip + lump_i,
+                     "Total invested": total, "Equal SIP": float(base), "Note": note})
     return pd.DataFrame(rows)
 
 
 def compare_with_equal(plan, last_px, last_dt):
-    """This plan vs a plain equal SIP every month, for months already executed."""
+    """This plan vs a plain equal SIP every month (same lumpsum), for months already executed."""
     d = plan[(plan["Status"] != "Upcoming") & plan["Price"].notna() & plan["SIP date"].notna()]
     if len(d) < 1:
         return None
     out = {"months": len(d)}
-    for key, col in (("val", "Suggested SIP"), ("eq", "Equal SIP")):
-        amt = d[col].to_numpy(float)
+    for key, series in (("val", d["Suggested SIP"] + d["Lumpsum"]), ("eq", d["Equal SIP"] + d["Lumpsum"])):
+        amt = series.to_numpy(float)
         units = float((amt / d["Price"].to_numpy(float)).sum())
         invested = float(amt.sum())
         value = units * last_px
@@ -440,6 +432,7 @@ def chart_ratio(plan, lines, shade_below):
 
 
 def chart_sip(plan, base):
+    """Monthly SIP amounts. The one-time lumpsum is left out so it does not flatten the bars."""
     x = [p.to_timestamp() for p in plan["period"]]
     known = (plan["Status"] != "Upcoming").to_numpy()
     op = [1.0 if k else 0.4 for k in known]
@@ -468,8 +461,9 @@ cur_p = pd.Period(today, "M")
 
 with st.sidebar:
     st.header("Your plan")
-    corpus = st.number_input("Total corpus (₹)", min_value=0, value=1200000, step=100000,
-                             help="The money you have set aside for this SIP. It sits in a safe place until each SIP is due.")
+    lump = st.number_input("Lumpsum at the start (₹)", min_value=0, value=500000, step=50000,
+                           help="Invested on the first trading day of the first SIP month, whatever the ratio is. "
+                                "Set 0 for SIPs only.")
     base_sip = st.number_input("Normal monthly SIP (₹)", min_value=0, value=25000, step=1000)
     months = int(st.number_input("SIP duration (months)", min_value=1, max_value=360, value=36, step=1))
     st.caption(f"= {months // 12} years {months % 12} months" if months % 12 else f"= {months // 12} years")
@@ -477,11 +471,11 @@ with st.sidebar:
                              help="Pick a past month to see how the rule would have worked. "
                                   "Any day in the month will do.")
     start_p = pd.Period(start_in, "M")
-    st.caption(f"First SIP: {start_p.strftime('%b %Y')}")
+    st.caption(f"First SIP and lumpsum: {start_p.strftime('%b %Y')}")
 
     st.header("What to invest in")
     mode = st.radio("Valuation ratio of", ["Index", "Mutual fund", "Stock"], horizontal=True,
-                    help="Pick the asset your SIP goes into. Its ratio decides the amount each month.")
+                    help="Pick the asset your money goes into. Its ratio decides the SIP amount each month.")
     kind, code, asset_name, asset_meta = None, None, "", ""
     if mode == "Index":
         choice = st.selectbox("Index", [n for _, n, _ in INDICES] + [CUSTOM_INDEX], help="Type in the box to search.")
@@ -561,7 +555,7 @@ with st.sidebar:
 # Header
 # ------------------------------------------------------------
 st.markdown('<div class="hero"><h1>Valuation-linked SIP Planner</h1>'
-            '<p>Turn a valuation rule into a SIP amount for every month · '
+            '<p>A lumpsum to start, then a SIP amount for every month · '
             'amounts follow the monthly CMP / 124 DMA ratio</p></div>', unsafe_allow_html=True)
 
 if "ran" not in st.session_state:
@@ -569,17 +563,14 @@ if "ran" not in st.session_state:
 if run:
     st.session_state.ran = True
 if not st.session_state.ran:
-    st.info("Enter your corpus, normal SIP and duration in the sidebar, choose what you invest in, then select **Plan my SIPs**.")
+    st.info("Enter your lumpsum, normal SIP and duration in the sidebar, choose what you invest in, then select **Plan my SIPs**.")
     st.stop()
 
 # ------------------------------------------------------------
 # Validate
 # ------------------------------------------------------------
-if corpus <= 0 or base_sip <= 0:
-    st.error("Enter a corpus and a normal monthly SIP greater than zero.")
-    st.stop()
-if base_sip > corpus:
-    st.error("The normal SIP is larger than the whole corpus.")
+if base_sip <= 0:
+    st.error("Enter a normal monthly SIP greater than zero.")
     st.stop()
 if raise_on and raise_below > top:
     st.error("The 'raise below' ratio must not be higher than the ratio set above it.")
@@ -626,17 +617,10 @@ def ratio_of(p):
     return float(mr.get(p - 1, float("nan")))
 
 
-plan = build_plan(start_p, months, float(corpus), float(base_sip), cur_p, ratio_of, rules, step, first_dt, first_px,
+plan = build_plan(start_p, months, float(lump), float(base_sip), cur_p, ratio_of, rules, step, first_dt, first_px,
                   skip_top=top if skip_mode else None, catch_up=catch_up)
 
 asset_card(asset_name, asset_meta + f" · data to {close.index[-1]:%d %b %Y}")
-
-normal_cost = base_sip * months
-reserve = corpus - normal_cost
-if reserve < 0:
-    st.warning(f"Your corpus covers the normal SIP for only **{int(corpus // base_sip)} of {months} months** "
-               f"({inr(normal_cost)} needed, {inr(corpus)} available). The plan stops paying when the corpus runs out, "
-               "and there is no reserve for extra SIPs. Raise the corpus or lower the SIP.")
 
 # ------------------------------------------------------------
 # This month
@@ -665,10 +649,12 @@ if len(cur_rows):
             parts.append(f"{inr(r0['Extra'])} extra")
         sub = " + ".join(parts)
     else:
-        sub = "Normal SIP, no extra" + (f" · {r0['Note']}" if r0["Note"] else "")
+        sub = "Normal SIP, no extra"
+    if r0["Lumpsum"] > 0:
+        sub += f" · plus {inr(r0['Lumpsum'])} lumpsum"
     kpi(c[2], "Suggested SIP this month", inr(r0["Suggested SIP"]), sub, big=True)
-    kpi(c[3], "Corpus left after this month", inr(r0["Corpus left"]),
-        f"{inr(max(r0['Corpus left'] - r0['Waiting'] - base_sip * (months - ci - 1), 0))} of it is spare for extra SIPs")
+    kpi(c[3], "Invested including this month", inr(r0["Total invested"]),
+        f"{inr(r0['Waiting'])} of skipped SIPs still waiting" if r0["Waiting"] > 0 else "Lumpsum and SIPs together")
 else:
     end_p = start_p + months - 1
     kpi(c[2], "Suggested SIP this month", "—", f"Your plan runs {start_p.strftime('%b %Y')} to {end_p.strftime('%b %Y')}, so this month is outside it")
@@ -681,21 +667,25 @@ st.write("")
 # Plan summary
 # ------------------------------------------------------------
 known = plan[plan["Status"] != "Upcoming"]
-spent = float(known["Suggested SIP"].sum())
+spent = float(known["Total this month"].sum())
 extra_used = float(known["Extra"].sum())
+sips_made = int((known["Suggested SIP"] > 0).sum())
 skipped_n = int(((known["Suggested SIP"] <= 0) & (known["Note"].str.startswith("Skipped"))).sum())
-left_now = float(corpus - spent)
 waiting_now = float(known["Waiting"].iloc[-1]) if len(known) else 0.0
-reserve_left = max(float(plan["Corpus left"].iloc[-1]), 0.0)
+top_mult = max(mults) if raise_on else 1.0
+normal_cost = base_sip * months
+max_outlay = lump + normal_cost * max(top_mult, 1.0)
+lump_date = first_dt.get(start_p)
 k = st.columns(5)
-kpi(k[0], "Total corpus", inr(corpus), f"{inr(base_sip)} a month for {months} months")
-kpi(k[1], "Most you'd need for normal SIPs" if skip_mode else "Needed for normal SIPs", inr(normal_cost),
-    "If every month turns out cheap" if skip_mode else "Always kept aside")
-kpi(k[2], "Reserve for extra SIPs", inr(max(reserve, 0)), "Corpus minus normal SIPs")
-kpi(k[3], "Extra invested so far", inr(extra_used), f"{inr(reserve_left)} of the reserve still unused")
-kpi(k[4], "Invested so far", inr(spent),
-    f"{len(known) - skipped_n} SIPs in {len(known)} months" + (f" · {skipped_n} skipped" if skip_mode else "")
-    + f" · {inr(left_now)} corpus left" + (f" · {inr(waiting_now)} skipped SIPs waiting" if waiting_now > 0 else ""))
+kpi(k[0], "Lumpsum at the start", inr(lump),
+    f"Invested {lump_date:%d %b %Y}" if (lump_date is not None and start_p <= cur_p) else f"Due in {start_p.strftime('%b %Y')}")
+kpi(k[1], "Normal SIPs in the plan", inr(normal_cost), f"{inr(base_sip)} a month for {months} months")
+kpi(k[2], "Most you could need", inr(max_outlay),
+    "Lumpsum, plus the top SIP band in every month" if raise_on else "Lumpsum, plus the normal SIP in every month")
+kpi(k[3], "Invested so far", inr(spent),
+    f"{sips_made} SIPs in {len(known)} months" + (f" · {skipped_n} skipped" if skip_mode else "")
+    + (f" · {inr(waiting_now)} waiting" if waiting_now > 0 else ""))
+kpi(k[4], "Extra invested so far", inr(extra_used), "Above the normal SIP, in cheap months")
 st.write("")
 
 tab1, tab2, tab3, tab4 = st.tabs(["Month by month", "Rule card", "Charts", "Compared with equal SIP"])
@@ -709,41 +699,44 @@ with tab1:
     if catch_up:
         cols.append("Catch-up")
     cols += ["Extra", "Suggested SIP"]
+    if lump > 0:
+        cols.append("Lumpsum")
+    cols += ["Total this month"]
     if catch_up:
         cols.append("Waiting")
-    cols += ["Corpus left", "Note"]
+    cols += ["Total invested", "Note"]
     money = {c_: st.column_config.NumberColumn(format="₹%.0f")
-             for c_ in ("Normal SIP", "Catch-up", "Extra", "Suggested SIP", "Waiting", "Corpus left")}
+             for c_ in ("Normal SIP", "Catch-up", "Extra", "Suggested SIP", "Lumpsum", "Total this month", "Waiting", "Total invested")}
     st.dataframe(show[cols], hide_index=True, use_container_width=True,
                  column_config={**money, "Ratio used": st.column_config.NumberColumn(format="%.3f")})
     st.caption("Past and current months use the real ratio. Future months show the normal SIP for now"
                + (f", to be invested only if that month's ratio is below {top:.2f}" if skip_mode else "; their extra amount is decided on the 1st trading day of that month")
-               + ". Corpus left is after that month's SIP."
+               + ". 'Suggested SIP' is the SIP alone; 'Total this month' adds the lumpsum in the first month. "
+               "'Total invested' is the running total."
                + (" 'Catch-up' is the SIP of earlier skipped months, and 'Waiting' is what is still to be invested." if catch_up else ""))
     csv = plan.drop(columns=["period"]).to_csv(index=False).encode()
     st.download_button("Download plan (CSV)", csv, "sip_plan.csv", "text/csv")
 
 with tab2:
     st.markdown("**What you invest at each ratio** (using your normal SIP of " + inr(base_sip) + ")")
-    rt = pd.DataFrame([{"Ratio": r["name"], "Rule": rule_label(r["mult"]),
-                        "SIP if the reserve allows": base_sip * r["mult"]} for r in rules])
+    rt = pd.DataFrame([{"Ratio": r["name"], "Rule": rule_label(r["mult"]), "SIP amount": base_sip * r["mult"]} for r in rules])
     st.dataframe(rt, hide_index=True, use_container_width=True,
-                 column_config={"SIP if the reserve allows": st.column_config.NumberColumn(format="₹%.0f")})
+                 column_config={"SIP amount": st.column_config.NumberColumn(format="₹%.0f")})
+    st.markdown(f"- **Lumpsum.** {inr(lump)} goes in on the first trading day of {start_p.strftime('%B %Y')}, whatever the ratio is. "
+                "The SIP rule applies from the first SIP month onward, on top of it." if lump > 0 else
+                "- **No lumpsum.** This plan is SIPs only.")
     if skip_mode:
         st.markdown(f"""
 - **Only when cheap.** At {top:.2f} and above there is no SIP that month. Below {top:.2f} you invest the normal SIP.
-""" + (f"""- **Skipped SIPs are invested later.** Each skipped month's SIP is added to the next month you invest. For example, with a {inr(base_sip)} SIP, if two months are skipped, the third gets {inr(base_sip * 3)} (the raised amount, if that month is very cheap, comes on top). Any skipped SIPs still waiting when the plan ends stay in your corpus.""" if catch_up else """- **Skipped money is not lost.** A skipped month spends nothing, so its normal SIP stays in the corpus and adds to the reserve that can fund extra SIPs later.""") + f"""
-- **Raised when very cheap.** """ + (f"Below {raise_below:.2f} the SIP goes up in steps as the ratio falls." if raise_on else "Switched off: every month you invest, the SIP is the normal amount.") + f"""
-- **Corpus protected.** The normal SIP for every remaining month, and any skipped SIPs waiting to be invested, are always kept aside first, so extra amounts never use up that money.
-- **Unused corpus.** Money not invested stays with you. Park it in a liquid or short-term debt fund until needed.
+""" + (f"""- **Skipped SIPs are invested later.** Each skipped month's SIP is added to the next month you invest. For example, with a {inr(base_sip)} SIP, if two months are skipped, the third gets {inr(base_sip * 3)} (the raised amount, if that month is very cheap, comes on top). Any skipped SIPs still waiting when the plan ends are not invested.""" if catch_up else """- **Skipped SIPs are dropped.** A skipped month puts nothing in, and the money is not made up later.""") + f"""
+- **Raised when very cheap.** """ + (f"Below {raise_below:.2f} the SIP goes up in steps as the ratio falls." if raise_on else "Switched off: every month you invest, the SIP is the normal amount.") + """
+- **No spending limit.** Amounts follow your multipliers. 'Most you could need' on the summary shows the highest possible total.
 """)
     else:
         st.markdown(f"""
 - **Never reduced.** At {top:.2f} and above you put in the normal SIP, and the SIP also stays normal down to {raise_below:.2f}.
 - **Raised only when cheap.** Below {raise_below:.2f} the SIP goes up in steps as the ratio falls.
-- **Corpus protected.** The normal SIP for every remaining month is always kept aside first. Extra amounts come only from the
-  reserve ({inr(max(reserve, 0))} now), so a long stretch of cheap months can use up the reserve but never the money for your normal SIPs.
-- **Unused corpus.** Money not used for SIPs stays with you. Park it in a liquid or short-term debt fund until needed.
+- **No spending limit.** Amounts follow your multipliers. 'Most you could need' on the summary shows the highest possible total.
 """)
 
 with tab3:
@@ -760,6 +753,8 @@ with tab3:
     else:
         st.info("No month in the plan has a ratio yet.")
     st.plotly_chart(chart_sip(plan, base_sip), use_container_width=True, config=cfg, key="c_sip")
+    if lump > 0:
+        st.caption(f"The {inr(lump)} lumpsum in {start_p.strftime('%b %Y')} is not drawn on the SIP chart, so the monthly bars stay readable.")
 
 with tab4:
     cmp_ = compare_with_equal(plan, float(close.iloc[-1]), close.index[-1])
@@ -778,9 +773,10 @@ with tab4:
         kpi(a[3], "Return (XIRR)", f"{v['xirr'] * 100:.1f}% a year" if not math.isnan(v["xirr"]) else "n/a",
             f"Equal SIP: {e['xirr'] * 100:.1f}% a year" if not math.isnan(e["xirr"]) else "Equal SIP: n/a")
         st.caption(f"Based on {cmp_['months']} completed months, buying at the first trading day's price and valuing at the "
-                   f"latest price ({close.index[-1]:%d %b %Y}). The equal SIP puts the normal amount in every month. "
+                   f"latest price ({close.index[-1]:%d %b %Y}). Both sides include the same {inr(lump)} lumpsum; the equal SIP "
+                   "puts the normal amount in every month. "
                    + (("Skipped SIPs are invested in the next SIP month, so the money goes in later but is not dropped. " if catch_up else
-                       "Skipped months keep their money uninvested, so compare average cost and return, not just the value. ")
+                       "Skipped months put nothing in, so compare average cost and return, not just the value. ")
                       if skip_mode else "The raised SIP puts in more money, so compare average cost and return, not just the value. ")
                    + "Past results do not predict future returns.")
 
