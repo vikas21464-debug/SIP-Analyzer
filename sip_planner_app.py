@@ -7,7 +7,8 @@
 #     1) Normal SIP, raise when cheap: normal SIP at or above 1.00 and down to 0.90; the SIP is
 #        raised in steps only below 0.90.
 #     2) Invest only when cheap: SIP only in months when the ratio is below 1.00 (or your own level);
-#        months at or above it are skipped. The raise-when-very-cheap steps can be kept or switched off.
+#        months at or above it are skipped. Skipped SIPs can be added to the next SIP month (catch-up),
+#        and the raise-when-very-cheap steps can be kept or switched off.
 #   Extra money always comes from the part of the corpus not needed for the remaining normal SIPs.
 # Data: Yahoo Finance (stocks, indices) and mfapi.in (AMFI mutual-fund NAV)
 # ============================================================
@@ -325,18 +326,19 @@ def rule_label(mult):
     return "Skip this month" if mult == 0 else "Normal SIP" if mult == 1 else f"{mult:g}× normal SIP"
 
 
-def build_plan(start_p, n, corpus, base, cur_p, ratio_of, rules, step, first_dt, first_px, skip_top=None):
+def build_plan(start_p, n, corpus, base, cur_p, ratio_of, rules, step, first_dt, first_px, skip_top=None, catch_up=False):
     """Month-by-month suggestion.
 
     Months up to and including the current month use the real ratio. Later months are shown at the normal SIP,
     because their ratio is not known yet. The corpus is split into
-      * the normal SIP for every remaining month (always protected), and
+      * the money already committed: the normal SIP for every remaining month, plus any skipped SIPs still
+        waiting to be invested (catch-up), and
       * a reserve (the rest of the corpus) that funds the extra amount in very cheap months.
-    A skipped month spends nothing, so its normal SIP automatically joins the reserve.
     skip_top: set to the cut-off ratio when the 'invest only when cheap' style is on.
+    catch_up: add the SIPs of skipped months to the next month that is invested.
     Also returns an 'Equal SIP' column: what a plain equal SIP every month would have put in.
     """
-    rows, left, eq_left = [], float(corpus), float(corpus)
+    rows, left, eq_left, owed = [], float(corpus), float(corpus), 0.0
     for i in range(n):
         p = start_p + i
         months_left = n - i
@@ -353,14 +355,19 @@ def build_plan(start_p, n, corpus, base, cur_p, ratio_of, rules, step, first_dt,
         else:
             rule = lookup(rules, ratio)
             mult, band, sig = rule["mult"], rule["name"], get_valuation_signal(ratio)
-        extra, note = 0.0, ""
+        extra, catch, note = 0.0, 0.0, ""
         if known and mult == 0.0:
             base_paid = 0.0
-            note = "Skipped: no ratio data" if math.isnan(ratio) else f"Skipped: ratio is at or above {skip_top:.2f}"
+            if catch_up:
+                owed += min(base, max(left - owed, 0.0))
+            why = "no ratio data" if math.isnan(ratio) else f"ratio is at or above {skip_top:.2f}"
+            note = f"Skipped: {why}" + (f" · {inr(owed)} waiting" if catch_up else "")
         else:
+            if catch_up and owed > 0:
+                catch = min(owed, max(left - base_paid, 0.0))
             if mult > 1.0:
                 want = int(base * (mult - 1.0) / step + 0.5) * step
-                cap = max(0.0, left - base * months_left)
+                cap = max(0.0, left - owed - base * months_left)
                 extra = max(0.0, min(want, math.floor(cap / step) * step))
                 if extra < want:
                     note = "Extra limited by the reserve"
@@ -368,13 +375,16 @@ def build_plan(start_p, n, corpus, base, cur_p, ratio_of, rules, step, first_dt,
                 note = "Corpus used up" if base_paid <= 0 else "Corpus runs short"
             if not known and skip_top is not None and not note:
                 note = f"Only if the ratio is below {skip_top:.2f}"
-        sip = base_paid + extra
+            if catch > 0:
+                note = (note + " · " if note else "") + f"includes {inr(catch)} of skipped SIPs"
+            owed = max(owed - catch, 0.0)
+        sip = base_paid + catch + extra
         left -= sip
         rows.append({"Month": p.strftime("%b %Y"), "period": p, "Status": status,
                      "SIP date": first_dt.get(p, pd.NaT), "Price": first_px.get(p, np.nan),
                      "Ratio used": ratio, "Signal": sig, "Ratio band": band, "Multiplier": mult,
-                     "Normal SIP": base_paid, "Extra": extra, "Suggested SIP": sip,
-                     "Corpus left": left, "Equal SIP": eq_paid, "Note": note})
+                     "Normal SIP": base_paid, "Catch-up": catch, "Extra": extra, "Suggested SIP": sip,
+                     "Waiting": owed, "Corpus left": left, "Equal SIP": eq_paid, "Note": note})
     return pd.DataFrame(rows)
 
 
@@ -432,18 +442,21 @@ def chart_ratio(plan, lines, shade_below):
 def chart_sip(plan, base):
     x = [p.to_timestamp() for p in plan["period"]]
     known = (plan["Status"] != "Upcoming").to_numpy()
-    colors = [P["raised"] if (k and e > 0) else P["normal"] for k, e in zip(known, plan["Extra"])]
-    fig = go.Figure(go.Bar(x=x, y=plan["Suggested SIP"], marker=dict(color=colors, opacity=[1.0 if k else 0.4 for k in known]),
-                           name="Suggested SIP", customdata=plan[["Multiplier", "Extra"]].to_numpy(),
-                           hovertemplate="₹%{y:,.0f} (extra ₹%{customdata[1]:,.0f}, %{customdata[0]:g}×)<extra>SIP</extra>"))
+    op = [1.0 if k else 0.4 for k in known]
+    fig = go.Figure()
+    for col, nm, color in (("Normal SIP", "Normal SIP", P["normal"]), ("Catch-up", "Skipped SIPs added", P["line"]),
+                           ("Extra", "Extra for a cheap month", P["raised"])):
+        if col == "Normal SIP" or (plan[col] > 0).any():
+            fig.add_trace(go.Bar(x=x, y=plan[col], name=nm, marker=dict(color=color, opacity=op),
+                                 hovertemplate="₹%{y:,.0f}<extra>" + nm + "</extra>"))
     fig.add_hline(y=base, line=dict(color=P["muted"], width=1.4, dash="dash"))
-    fig.add_trace(go.Scatter(x=[None], y=[None], mode="lines", name="Normal SIP", line=dict(color=P["muted"], width=1.4, dash="dash")))
+    fig.add_trace(go.Scatter(x=[None], y=[None], mode="lines", name="Normal SIP level", line=dict(color=P["muted"], width=1.4, dash="dash")))
     sk = plan[(plan["Status"] != "Upcoming") & (plan["Suggested SIP"] <= 0)]
     if len(sk):
         fig.add_trace(go.Scatter(x=[p.to_timestamp() for p in sk["period"]], y=[0] * len(sk), mode="markers",
                                  name="Skipped month", marker=dict(symbol="x", size=9, color=P["down"]),
                                  hovertemplate="No SIP this month<extra></extra>"))
-    fig.update_layout(bargap=0.25)
+    fig.update_layout(barmode="stack", bargap=0.25)
     return style_fig(fig, "Suggested SIP each month (faded bars are months still to come)", ytitle="₹")
 
 
@@ -522,10 +535,14 @@ with st.sidebar:
         top = st.number_input("Normal SIP when ratio is at or above", min_value=0.50, max_value=2.00, value=1.00, step=0.01,
                               format="%.2f", key="top_link")
         raise_on = True
+        catch_up = False
     else:
         top = st.number_input("Invest only when ratio is below", min_value=0.50, max_value=2.00, value=1.00, step=0.01,
                               format="%.2f", key="top_skip",
                               help="Months with a ratio at or above this level get no SIP. Exactly equal is skipped.")
+        catch_up = st.checkbox("Invest skipped months' SIPs in the next SIP month", value=True,
+                               help="Example: with a 50,000 SIP, if January and February are skipped, March gets "
+                                    "50,000 + 100,000 = 150,000. Untick to simply drop the skipped SIPs.")
         raise_on = st.checkbox("Also raise the SIP when it is very cheap", value=True,
                                help="Keeps the extra-SIP steps below the level set next. Untick for a flat normal SIP "
                                     "in every month you invest.")
@@ -610,7 +627,7 @@ def ratio_of(p):
 
 
 plan = build_plan(start_p, months, float(corpus), float(base_sip), cur_p, ratio_of, rules, step, first_dt, first_px,
-                  skip_top=top if skip_mode else None)
+                  skip_top=top if skip_mode else None, catch_up=catch_up)
 
 asset_card(asset_name, asset_meta + f" · data to {close.index[-1]:%d %b %Y}")
 
@@ -640,13 +657,18 @@ if len(cur_rows):
     r0 = plan.loc[ci]
     if r0["Suggested SIP"] <= 0 and r0["Note"].startswith("Skipped"):
         sub = r0["Note"]
-    elif r0["Extra"] > 0:
-        sub = f"{inr(r0['Normal SIP'])} normal + {inr(r0['Extra'])} extra"
+    elif r0["Extra"] > 0 or r0["Catch-up"] > 0:
+        parts = [f"{inr(r0['Normal SIP'])} normal"]
+        if r0["Catch-up"] > 0:
+            parts.append(f"{inr(r0['Catch-up'])} skipped SIPs")
+        if r0["Extra"] > 0:
+            parts.append(f"{inr(r0['Extra'])} extra")
+        sub = " + ".join(parts)
     else:
         sub = "Normal SIP, no extra" + (f" · {r0['Note']}" if r0["Note"] else "")
     kpi(c[2], "Suggested SIP this month", inr(r0["Suggested SIP"]), sub, big=True)
     kpi(c[3], "Corpus left after this month", inr(r0["Corpus left"]),
-        f"{inr(max(r0['Corpus left'] - base_sip * (months - ci - 1), 0))} of it is spare for extra SIPs")
+        f"{inr(max(r0['Corpus left'] - r0['Waiting'] - base_sip * (months - ci - 1), 0))} of it is spare for extra SIPs")
 else:
     end_p = start_p + months - 1
     kpi(c[2], "Suggested SIP this month", "—", f"Your plan runs {start_p.strftime('%b %Y')} to {end_p.strftime('%b %Y')}, so this month is outside it")
@@ -663,6 +685,7 @@ spent = float(known["Suggested SIP"].sum())
 extra_used = float(known["Extra"].sum())
 skipped_n = int(((known["Suggested SIP"] <= 0) & (known["Note"].str.startswith("Skipped"))).sum())
 left_now = float(corpus - spent)
+waiting_now = float(known["Waiting"].iloc[-1]) if len(known) else 0.0
 reserve_left = max(float(plan["Corpus left"].iloc[-1]), 0.0)
 k = st.columns(5)
 kpi(k[0], "Total corpus", inr(corpus), f"{inr(base_sip)} a month for {months} months")
@@ -672,7 +695,7 @@ kpi(k[2], "Reserve for extra SIPs", inr(max(reserve, 0)), "Corpus minus normal S
 kpi(k[3], "Extra invested so far", inr(extra_used), f"{inr(reserve_left)} of the reserve still unused")
 kpi(k[4], "Invested so far", inr(spent),
     f"{len(known) - skipped_n} SIPs in {len(known)} months" + (f" · {skipped_n} skipped" if skip_mode else "")
-    + f" · {inr(left_now)} corpus left")
+    + f" · {inr(left_now)} corpus left" + (f" · {inr(waiting_now)} skipped SIPs waiting" if waiting_now > 0 else ""))
 st.write("")
 
 tab1, tab2, tab3, tab4 = st.tabs(["Month by month", "Rule card", "Charts", "Compared with equal SIP"])
@@ -682,14 +705,21 @@ with tab1:
     show["Status"] = show["Status"].map({"Done": "✅ Done", "This month": "👉 This month", "Upcoming": "⏳ Upcoming"})
     show["SIP date"] = show["SIP date"].apply(lambda d: d.strftime("%d-%m-%Y") if pd.notna(d) else "—")
     show["Multiplier"] = show["Multiplier"].map(lambda m: "Skip" if m == 0 else f"{m:g}×")
-    cols = ["Month", "Status", "SIP date", "Ratio used", "Signal", "Ratio band", "Multiplier",
-            "Normal SIP", "Extra", "Suggested SIP", "Corpus left", "Note"]
-    money = {c_: st.column_config.NumberColumn(format="₹%.0f") for c_ in ("Normal SIP", "Extra", "Suggested SIP", "Corpus left")}
+    cols = ["Month", "Status", "SIP date", "Ratio used", "Signal", "Ratio band", "Multiplier", "Normal SIP"]
+    if catch_up:
+        cols.append("Catch-up")
+    cols += ["Extra", "Suggested SIP"]
+    if catch_up:
+        cols.append("Waiting")
+    cols += ["Corpus left", "Note"]
+    money = {c_: st.column_config.NumberColumn(format="₹%.0f")
+             for c_ in ("Normal SIP", "Catch-up", "Extra", "Suggested SIP", "Waiting", "Corpus left")}
     st.dataframe(show[cols], hide_index=True, use_container_width=True,
                  column_config={**money, "Ratio used": st.column_config.NumberColumn(format="%.3f")})
     st.caption("Past and current months use the real ratio. Future months show the normal SIP for now"
                + (f", to be invested only if that month's ratio is below {top:.2f}" if skip_mode else "; their extra amount is decided on the 1st trading day of that month")
-               + ". Corpus left is after that month's SIP.")
+               + ". Corpus left is after that month's SIP."
+               + (" 'Catch-up' is the SIP of earlier skipped months, and 'Waiting' is what is still to be invested." if catch_up else ""))
     csv = plan.drop(columns=["period"]).to_csv(index=False).encode()
     st.download_button("Download plan (CSV)", csv, "sip_plan.csv", "text/csv")
 
@@ -702,9 +732,9 @@ with tab2:
     if skip_mode:
         st.markdown(f"""
 - **Only when cheap.** At {top:.2f} and above there is no SIP that month. Below {top:.2f} you invest the normal SIP.
-- **Skipped money is not lost.** A skipped month spends nothing, so its normal SIP stays in the corpus and adds to the reserve that can fund extra SIPs later.
+""" + (f"""- **Skipped SIPs are invested later.** Each skipped month's SIP is added to the next month you invest. For example, with a {inr(base_sip)} SIP, if two months are skipped, the third gets {inr(base_sip * 3)} (the raised amount, if that month is very cheap, comes on top). Any skipped SIPs still waiting when the plan ends stay in your corpus.""" if catch_up else """- **Skipped money is not lost.** A skipped month spends nothing, so its normal SIP stays in the corpus and adds to the reserve that can fund extra SIPs later.""") + f"""
 - **Raised when very cheap.** """ + (f"Below {raise_below:.2f} the SIP goes up in steps as the ratio falls." if raise_on else "Switched off: every month you invest, the SIP is the normal amount.") + f"""
-- **Corpus protected.** The normal SIP for every remaining month is always kept aside first, so extra amounts never use up money you may need for later cheap months.
+- **Corpus protected.** The normal SIP for every remaining month, and any skipped SIPs waiting to be invested, are always kept aside first, so extra amounts never use up that money.
 - **Unused corpus.** Money not invested stays with you. Park it in a liquid or short-term debt fund until needed.
 """)
     else:
@@ -749,7 +779,8 @@ with tab4:
             f"Equal SIP: {e['xirr'] * 100:.1f}% a year" if not math.isnan(e["xirr"]) else "Equal SIP: n/a")
         st.caption(f"Based on {cmp_['months']} completed months, buying at the first trading day's price and valuing at the "
                    f"latest price ({close.index[-1]:%d %b %Y}). The equal SIP puts the normal amount in every month. "
-                   + ("Skipped months keep their money uninvested, so compare average cost and return, not just the value. "
+                   + (("Skipped SIPs are invested in the next SIP month, so the money goes in later but is not dropped. " if catch_up else
+                       "Skipped months keep their money uninvested, so compare average cost and return, not just the value. ")
                       if skip_mode else "The raised SIP puts in more money, so compare average cost and return, not just the value. ")
                    + "Past results do not predict future returns.")
 
