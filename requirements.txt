@@ -1,5 +1,6 @@
-numpy
+streamlit>=1.35
+yfinance>=0.2.40
 pandas
-plotly
-streamlit
-yfinance
+numpy
+plotly>=5.20
+requests
